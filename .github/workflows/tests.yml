@@ -1,0 +1,195 @@
+# Proefversie van ‘Tests’ uit PortfolioChecklist, voor de proef met de merge queue. Alleen nepinhoud.
+# - Zelfde triggers als PortfolioChecklist (zonder workflow_dispatch), plus merge_group: zonder die trigger meldt een groep in de wachtrij
+#   nooit de check ‘tests’ en komt geen PR op main.
+# - Zelfde concurrencygroep als PortfolioChecklist: per ref, een nieuwe push stopt de lopende run. Elke groep in de wachtrij heeft een eigen
+#   ref (gh-readonly-queue/main/pr-<nr>-<sha>); de proef moet laten zien dat groepen elkaar niet stoppen (meetpunt 9).
+# - ‘kies’: schrijft gebeurtenis, ref, commit en bij merge_group basis, kop en de commits van de groep naar de jobsamenvatting, en kiest
+#   ‘alleen documentatie’ op het verschil. Bij merge_group: merge_group.base_sha..GITHUB_SHA (meetpunt 7); bij een PR de samenvoegcommit
+#   tegen zijn eerste ouder; bij een push naar main event.before..GITHUB_SHA. Bij elke twijfel draait alles.
+# - ‘traag’: 150 s wachten, model voor de echte duur. ‘som’: telt de getallen in getallen/*.txt op en faalt boven 10, zodat een PR alleen
+#   groen en in combinatie rood kan zijn.
+# - ‘tests’: het oordeel met precies deze naam (if: always(), nooit overgeslagen; een overgeslagen verplichte check telt bij GitHub als
+#   geslaagd). Groen alleen na een groene ‘kies’ met een uitdrukkelijke uitkomst en daarbij groene ‘traag’ en ‘som’, of bij alleen
+#   documentatie beide overgeslagen.
+# - Op een PR in concept start niets, zoals in PortfolioChecklist. Alleen leesrechten; actions vastgezet op een commit.
+name: Tests
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  kies:
+    name: kies
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      volledig: ${{ steps.kies.outputs.volledig }}
+    steps:
+      - name: Checkout (volledige geschiedenis, voor de basis van het verschil)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gebeurtenis vastleggen en kiezen
+        id: kies
+        env:
+          GEBEURTENIS: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          PR_NR: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          basis=""; reden=""; volledig=ja
+          case "$GEBEURTENIS" in
+            merge_group) basis="$MG_BASE" ;;
+            pull_request) basis="$(git rev-parse HEAD^1 2>/dev/null || true)" ;;
+            push) [ "$PUSH_BEFORE" = 0000000000000000000000000000000000000000 ] || basis="$PUSH_BEFORE" ;;
+          esac
+          {
+            echo "## kies (Tests)"
+            echo
+            echo "| Gegeven | Waarde |"
+            echo "|---|---|"
+            echo "| gebeurtenis | \`$GEBEURTENIS\` |"
+            echo "| ref | \`$REF\` |"
+            echo "| GITHUB_SHA | \`$GITHUB_SHA\` |"
+            echo "| HEAD na checkout | \`$(git rev-parse HEAD)\` |"
+            echo "| PR | ${PR_NR:--} |"
+            echo "| merge_group.base_ref | \`${MG_BASE_REF:--}\` |"
+            echo "| merge_group.base_sha | \`${MG_BASE:--}\` |"
+            echo "| merge_group.head_ref | \`${MG_HEAD_REF:--}\` |"
+            echo "| merge_group.head_sha | \`${MG_HEAD:--}\` |"
+            echo "| head_sha gelijk aan GITHUB_SHA | $([ -n "$MG_HEAD" ] && { [ "$MG_HEAD" = "$GITHUB_SHA" ] && echo ja || echo nee; } || echo -) |"
+            echo "| basis van het verschil | \`${basis:--}\` |"
+            echo
+          } >> "$S"
+          if [ -z "$basis" ]; then
+            reden="geen basis"
+          elif ! git cat-file -e "${basis}^{commit}" 2>/dev/null; then
+            reden="basis niet in de geschiedenis"
+          fi
+          if [ -z "$reden" ]; then
+            {
+              echo "### Commits van basis tot GITHUB_SHA (bij merge_group: de groep, inclusief PR's ervoor in de wachtrij)"
+              echo '```'
+              git log --oneline --no-decorate "$basis..$GITHUB_SHA"
+              echo '```'
+              echo "### Gewijzigde bestanden basis..GITHUB_SHA"
+              echo '```'
+              git diff --name-only "$basis" "$GITHUB_SHA"
+              echo '```'
+              if [ "$GEBEURTENIS" = merge_group ]; then
+                echo "### Ter vergelijking: gewijzigde bestanden van de eigen samenvoegcommit (HEAD^1..HEAD)"
+                echo '```'
+                git diff --name-only HEAD^1 HEAD || echo "(geen eerste ouder)"
+                echo '```'
+              fi
+            } >> "$S"
+            bestanden="$(git diff --name-only "$basis" "$GITHUB_SHA")"
+            if [ -z "$bestanden" ]; then
+              reden="geen verschil"
+            else
+              volledig=nee
+              while IFS= read -r f; do
+                case "$f" in docs/*|*.md) ;; *) volledig=ja ;; esac
+              done <<< "$bestanden"
+            fi
+          fi
+          if [ -n "$reden" ]; then volledig=ja; uitleg="volledig ($reden: bij twijfel draait alles)"
+          elif [ "$volledig" = nee ]; then uitleg="alleen documentatie: traag en som starten niet"
+          else uitleg="volledig: er wijzigt meer dan documentatie"; fi
+          echo "**Keuze:** $uitleg" >> "$S"
+          echo "$uitleg"
+          echo "volledig=$volledig" >> "$GITHUB_OUTPUT"
+
+  traag:
+    name: traag
+    needs: kies
+    if: needs.kies.outputs.volledig == 'ja'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Wachten (150 s, model voor de echte duur)
+        run: sleep 150
+
+  som:
+    name: som
+    needs: kies
+    if: needs.kies.outputs.volledig == 'ja'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Getallen optellen (rood boven 10)
+        run: |
+          set -euo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          totaal=0
+          { echo "## som"; echo; echo "| Bestand | Waarde |"; echo "|---|---|"; } >> "$S"
+          for f in getallen/*.txt; do
+            [ -e "$f" ] || continue
+            w="$(tr -d '[:space:]' < "$f")"
+            if ! [[ "$w" =~ ^-?[0-9]+$ ]]; then
+              echo "::error file=$f::geen geheel getal: '$w'"; echo "| \`$f\` | geen geheel getal |" >> "$S"; exit 1
+            fi
+            totaal=$((totaal + w))
+            echo "| \`$f\` | $w |" >> "$S"
+          done
+          echo "| **totaal** | **$totaal** |" >> "$S"
+          if [ "$totaal" -gt 10 ]; then
+            echo "::error::som $totaal is groter dan 10"; exit 1
+          fi
+          echo "som $totaal: groen"
+
+  tests:
+    name: tests
+    needs: [kies, traag, som]
+    # always(): ook als een deel rood of geannuleerd is (dan rood of afgebroken, nooit groen), en nooit overgeslagen; niet op een concept
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Oordeel (groen alleen als alle delen groen zijn, of bij alleen documentatie bewust overgeslagen)
+        env:
+          KIES: ${{ needs.kies.result }}
+          VOLLEDIG: ${{ needs.kies.outputs.volledig }}
+          TRAAG: ${{ needs.traag.result }}
+          SOM: ${{ needs.som.result }}
+        run: |
+          rood=""; afgebroken=""
+          deel(){ if [ "$2" = cancelled ]; then afgebroken="$afgebroken $1"; else rood="$rood $1 ($2)"; fi; }
+          [ "$KIES" = success ] || deel kies "$KIES"
+          if [ "$KIES" = success ] && [ "$VOLLEDIG" = nee ]; then
+            for x in "traag=$TRAAG" "som=$SOM"; do [ "${x#*=}" = skipped ] || deel "${x%%=*}" "${x#*=} (bij alleen documentatie hoort die niet te starten)"; done
+            if [ -z "$rood$afgebroken" ]; then echo "tests groen: alleen documentatie (kies); traag en som niet gestart"; exit 0; fi
+          else
+            [ "$KIES" != success ] || [ "$VOLLEDIG" = ja ] || deel kies "geen uitkomst volledig=ja|nee: '$VOLLEDIG'"
+            [ "$TRAAG" = success ] || deel traag "$TRAAG"
+            [ "$SOM" = success ] || deel som "$SOM"
+            if [ -z "$rood$afgebroken" ]; then echo "tests groen: kies, traag en som groen"; exit 0; fi
+          fi
+          [ -z "$rood" ] || echo "::error::tests rood:$rood"
+          [ -z "$afgebroken" ] || echo "::error::tests afgebroken:$afgebroken"
+          exit 1

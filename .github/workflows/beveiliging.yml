@@ -1,0 +1,157 @@
+# Proefversie van ‘Beveiliging’ uit PortfolioChecklist, voor de proef met de merge queue. Alleen nepinhoud.
+# - Zelfde triggers als PortfolioChecklist (zonder workflow_dispatch), plus merge_group: zonder die trigger meldt een groep in de wachtrij
+#   nooit de check ‘beveiliging’.
+# - Zelfde concurrencygroep als PortfolioChecklist: per ref; alleen bij pull_request stopt een nieuwe push de lopende run.
+# - ‘kies’: zoals in ‘Tests’ (gebeurtenis, ref, commit, basis en kop van de groep naar de jobsamenvatting; alleen documentatie op het
+#   verschil). Daarnaast, zoals in PortfolioChecklist: op een PR in concept start ‘traag’ niet.
+# - ‘traag’: 60 s wachten, model voor security, audit en gitleaks samen.
+# - ‘beveiliging’: het oordeel met precies deze naam (if: always()). Groen alleen als ‘kies’ en ‘traag’ groen zijn; ‘traag’ mag alleen
+#   ontbreken als ‘kies’ uitdrukkelijk ‘concept’ of ‘alleen documentatie’ meldde.
+# - Alleen leesrechten; actions vastgezet op een commit.
+name: Beveiliging
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beveiliging-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  kies:
+    name: kies
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      nodig: ${{ steps.kies.outputs.nodig }}
+      waarom: ${{ steps.kies.outputs.waarom }}
+    steps:
+      - name: Checkout (volledige geschiedenis, voor de basis van het verschil)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gebeurtenis vastleggen en kiezen
+        id: kies
+        env:
+          GEBEURTENIS: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          PR_NR: ${{ github.event.pull_request.number }}
+          CONCEPT: ${{ github.event.pull_request.draft }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          basis=""; reden=""
+          case "$GEBEURTENIS" in
+            merge_group) basis="$MG_BASE" ;;
+            pull_request) basis="$(git rev-parse HEAD^1 2>/dev/null || true)" ;;
+            push) [ "$PUSH_BEFORE" = 0000000000000000000000000000000000000000 ] || basis="$PUSH_BEFORE" ;;
+          esac
+          {
+            echo "## kies (Beveiliging)"
+            echo
+            echo "| Gegeven | Waarde |"
+            echo "|---|---|"
+            echo "| gebeurtenis | \`$GEBEURTENIS\` |"
+            echo "| ref | \`$REF\` |"
+            echo "| GITHUB_SHA | \`$GITHUB_SHA\` |"
+            echo "| HEAD na checkout | \`$(git rev-parse HEAD)\` |"
+            echo "| PR | ${PR_NR:--} |"
+            echo "| concept | ${CONCEPT:--} |"
+            echo "| merge_group.base_ref | \`${MG_BASE_REF:--}\` |"
+            echo "| merge_group.base_sha | \`${MG_BASE:--}\` |"
+            echo "| merge_group.head_ref | \`${MG_HEAD_REF:--}\` |"
+            echo "| merge_group.head_sha | \`${MG_HEAD:--}\` |"
+            echo "| head_sha gelijk aan GITHUB_SHA | $([ -n "$MG_HEAD" ] && { [ "$MG_HEAD" = "$GITHUB_SHA" ] && echo ja || echo nee; } || echo -) |"
+            echo "| basis van het verschil | \`${basis:--}\` |"
+            echo
+          } >> "$S"
+          if [ "$GEBEURTENIS" = pull_request ] && [ "$CONCEPT" = true ]; then
+            echo "**Keuze:** concept: traag start niet (wel bij Ready for review)" >> "$S"
+            echo "concept"
+            { echo "nodig=nee"; echo "waarom=concept"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$basis" ]; then
+            reden="geen basis"
+          elif ! git cat-file -e "${basis}^{commit}" 2>/dev/null; then
+            reden="basis niet in de geschiedenis"
+          fi
+          volledig=ja
+          if [ -z "$reden" ]; then
+            {
+              echo "### Commits van basis tot GITHUB_SHA (bij merge_group: de groep, inclusief PR's ervoor in de wachtrij)"
+              echo '```'
+              git log --oneline --no-decorate "$basis..$GITHUB_SHA"
+              echo '```'
+            } >> "$S"
+            bestanden="$(git diff --name-only "$basis" "$GITHUB_SHA")"
+            if [ -z "$bestanden" ]; then
+              reden="geen verschil"
+            else
+              volledig=nee
+              while IFS= read -r f; do
+                case "$f" in docs/*|*.md) ;; *) volledig=ja ;; esac
+              done <<< "$bestanden"
+            fi
+          fi
+          if [ -n "$reden" ]; then volledig=ja; uitleg="volledig ($reden: bij twijfel draait alles)"
+          elif [ "$volledig" = nee ]; then uitleg="alleen documentatie: traag start niet"
+          else uitleg="volledig: er wijzigt meer dan documentatie"; fi
+          echo "**Keuze:** $uitleg" >> "$S"
+          echo "$uitleg"
+          if [ "$volledig" = ja ]; then
+            { echo "nodig=ja"; echo "waarom=volledig"; } >> "$GITHUB_OUTPUT"
+          else
+            { echo "nodig=nee"; echo "waarom=alleen-documentatie"; } >> "$GITHUB_OUTPUT"
+          fi
+
+  traag:
+    name: traag
+    needs: kies
+    if: needs.kies.outputs.nodig == 'ja'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Wachten (60 s, model voor security, audit en gitleaks)
+        run: sleep 60
+
+  beveiliging:
+    name: beveiliging
+    needs: [kies, traag]
+    # always(): ook als een deel rood of geannuleerd is (dan rood of afgebroken, nooit groen), en nooit overgeslagen
+    if: always()
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Oordeel (groen alleen als kies en traag groen zijn; traag mag alleen op een concept of bij alleen documentatie ontbreken)
+        env:
+          KIES: ${{ needs.kies.result }}
+          NODIG: ${{ needs.kies.outputs.nodig }}
+          WAAROM: ${{ needs.kies.outputs.waarom }}
+          TRAAG: ${{ needs.traag.result }}
+        run: |
+          rood=""; afgebroken=""
+          if [ "$TRAAG" = skipped ] && [ "$KIES" = success ] && [ "$NODIG" = nee ] && { [ "$WAAROM" = concept ] || [ "$WAAROM" = alleen-documentatie ]; }; then
+            TRAAG=success; echo "$WAAROM: traag overgeslagen (niet gestart)"; fi
+          for x in "kies=$KIES" "traag=$TRAAG"; do
+            if [ "${x#*=}" = success ]; then :; elif [ "${x#*=}" = cancelled ]; then afgebroken="$afgebroken ${x%%=*}"; else rood="$rood ${x%%=*} (${x#*=})"; fi
+          done
+          if [ -z "$rood$afgebroken" ]; then echo "beveiliging groen: kies en traag groen"; exit 0; fi
+          [ -z "$rood" ] || echo "::error::beveiliging rood:$rood"
+          [ -z "$afgebroken" ] || echo "::error::beveiliging afgebroken:$afgebroken"
+          exit 1
