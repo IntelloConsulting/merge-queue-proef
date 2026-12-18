@@ -1,4 +1,4 @@
-regel 1: begin
+regel 1: tekst van R1-6
 regel 2: begin
 regel 3: begin
 regel 4: begin
